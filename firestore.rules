@@ -1,0 +1,1025 @@
+rules_version = '2';
+
+// ===============================================================
+// Traack Finance — Cloud Firestore Security Rules (Standard Edition)
+// ===============================================================
+//
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: appMeta/{docId}
+// Document ID: 'bootstrap' (singleton) or internal metadata doc IDs
+// Fields (bootstrap):
+//   - initialized: bool (required, must be true)
+//   - adminUid: string (required, <= 128 chars, must equal creator UID on create)
+//   - poolName: string | null (optional, <= 100 chars)
+//   - createdAt: timestamp | string | int (optional, immutable on update)
+//   - updatedAt: timestamp | string | int (optional)
+//
+// Collection: loginLookup/{lookupKey}
+// Document ID: 'id_<loginid>' or 'mob_<digits>'
+// Fields:
+//   - uid: string (required, <= 128 chars, immutable for non-admins)
+//   - authEmail: string (required, valid email <= 160 chars)
+//   - kind: string (required, 'id' | 'mob', must match lookupKey prefix)
+//   - loginId: string | null (optional, <= 80 chars)
+//   - phone: string | null (optional, <= 32 chars)
+//   - key: string | null (optional, <= 120 chars)
+//   - value: string | null (optional, <= 120 chars)
+//   - createdBy: string | null (optional, <= 128 chars)
+//   - createdAt: timestamp | string | int (optional, immutable on update)
+//   - updatedAt: timestamp | string | int (optional)
+//
+// Collection: invites/{emailLower}
+// Document ID: lowercase invited email address (<= 160 chars)
+// Fields:
+//   - status: string (required, 'pending' | 'claimed' | 'revoked' | 'expired')
+//   - email: string | null (optional, <= 160 chars, immutable on update)
+//   - authEmail: string | null (optional, <= 160 chars)
+//   - name: string | null (optional, <= 100 chars)
+//   - phone: string | null (optional, <= 32 chars)
+//   - loginId: string | null (optional, <= 80 chars)
+//   - memberId: string | null (optional, <= 80 chars)
+//   - role: string | null (optional, 'admin' | 'member')
+//   - invitedByUid: string | null (optional, <= 128 chars)
+//   - invitedByName: string | null (optional, <= 100 chars)
+//   - claimedByUid: string | null (optional, <= 128 chars; required == auth.uid on claim)
+//   - claimedAt: timestamp | string | int (optional)
+//   - expiresAt: timestamp | string | int (optional)
+//   - createdAt: timestamp | string | int (optional, immutable on update)
+//   - updatedAt: timestamp | string | int (optional)
+//
+// Collection: users/{uid}
+// Document ID: Firebase Auth UID
+// Fields (contains PII — owner & admin read only):
+//   - uid: string (required, must match document ID, immutable)
+//   - role: string (required, 'admin' | 'member', admin-controlled)
+//   - status: string (required, 'active' | 'invited' | 'disabled', admin-controlled)
+//   - memberId: string | null (optional, <= 80 chars, admin-controlled)
+//   - authEmail: string | null (optional, <= 160 chars, admin-controlled)
+//   - loginId: string | null (optional, <= 80 chars, admin-controlled)
+//   - name: string | null (optional, <= 100 chars, self-editable)
+//   - phone: string | null (optional, <= 32 chars, self-editable)
+//   - theme: string | null (optional, <= 30 chars, self-editable)
+//   - notificationPrefs: map | null (optional, <= 30 keys, self-editable)
+//   - tourCompleted: bool | null (optional, self-editable)
+//   - lastLoginAt: timestamp | string | int (optional, self-editable)
+//   - createdAt: timestamp | string | int (optional, immutable)
+//   - updatedAt: timestamp | string | int (optional, self-editable)
+//
+// Collection: members/{memberId}
+// Document ID: member ID (shared pool roster; avoid storing private PII here)
+// Fields:
+//   - name: string (required, 1..100 chars)
+//   - units: number (required, finite >= 0)
+//   - contrib: number (required, finite >= 0)
+//   - wd: number (required, finite >= 0)
+//   - spent: number (required, finite >= 0)
+//   - status: string (required, 'active' | 'removed')
+//   - role: string (required, 'Admin' | 'Member' | 'Treasurer')
+//   - Plus bounded optional ledger/display metadata (<= 35 total keys)
+//
+// Collection: contributions/{id}
+// Fields:
+//   - memberId: string (required, 1..80 chars)
+//   - amount: number (required, finite > 0)
+//   - date: string (required, YYYY-MM-DD, <= 10 chars)
+//   - Plus bounded optional metadata (<= 30 total keys)
+//
+// Collection: investments/{id}
+// Fields:
+//   - name: string (required, 1..120 chars)
+//   - cat: string (required, 'Stock' | 'ETF' | 'Gold' | 'Silver' | 'Other')
+//   - qty: number (required, finite >= 0)
+//   - cost: number (required, finite >= 0)
+//   - price: number (required, finite >= 0)
+//   - Plus bounded optional metadata (<= 35 total keys)
+//
+// Collection: transactions/{id}
+// Fields:
+//   - type: string (required, 1..20 chars)
+//   - date: string (required, YYYY-MM-DD, <= 10 chars)
+//   - amount: number (required, finite >= 0)
+//   - Plus bounded optional metadata (<= 35 total keys)
+//
+// Collection: transfers/{id}
+// Fields:
+//   - fromMemberId: string (required, 1..80 chars)
+//   - toMemberId: string (required, 1..80 chars, != fromMemberId)
+//   - qty: number (required, finite > 0)
+//   - Plus bounded optional metadata (<= 30 total keys)
+//
+// Collection: withdrawals/{id}
+// Fields:
+//   - memberId: string (required, 1..80 chars)
+//   - amount: number (required, finite > 0)
+//   - date: string (required, YYYY-MM-DD, <= 10 chars)
+//   - status: string (required, 'pending' | 'approved' | 'completed' | 'rejected')
+//   - requestedByUid: string | null (optional; required == auth.uid on member create, immutable)
+//   - Plus bounded optional fields (strictly restricted on member create)
+//
+// Collection: plEntries/{id}
+// Fields:
+//   - date: string (required, YYYY-MM-DD, <= 10 chars)
+//   - name: string (required, 1..120 chars)
+//   - qty: number (required, finite > 0)
+//   - Plus bounded optional P&L/tax metadata (pnl/pl/realizedPl may be negative)
+//
+// Collection: notifications/{id}
+// Fields:
+//   - title / message / body: string (at least one required non-empty; bounded)
+//   - targetUid: string | null (optional, <= 128 chars; null/'' means broadcast)
+//   - readBy: list (optional, <= 500 entries; members may toggle only own UID)
+//   - clearedBy: list (optional, <= 500 entries; members may toggle only own UID)
+//
+// Collection: notificationState/{uid}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - readIds: list | null (optional, <= 1000 entries)
+//   - clearedIds: list | null (optional, <= 1000 entries)
+//   - clearedBeforeMs: number | null (optional, finite >= 0)
+//   - prefs: map | null (optional, <= 30 keys)
+//   - updatedAt: timestamp | string | int (optional)
+//
+// Collection: announcements/{id}
+// Fields:
+//   - title / body / message: string (at least one required non-empty; bounded)
+//   - Plus bounded optional display metadata (<= 25 total keys)
+//
+// Collection: auditLogs/{id} (immutable after create)
+// Fields:
+//   - actorUid: string (required, must equal creator auth.uid)
+//   - action: string (required, 1..60 chars)
+//   - Plus bounded optional audit metadata (<= 25 total keys)
+//
+// Collection: backups/{id} (immutable snapshots after create)
+// Fields:
+//   - Bounded backup metadata (<= 25 total keys) and optional payload/data snapshot
+//
+// Collection: settings/{docId}
+// Fields:
+//   - Bounded pool/app settings (<= 50 total keys)
+//
+// Collection: pushDevices/{deviceId}
+// Fields:
+//   - uid: string (required, must equal auth.uid, immutable)
+//   - token: string (required, 1..4096 chars)
+//   - platform, userAgent, deviceName, enabled, createdAt, updatedAt, lastSeenAt
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Auth & Role Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasAuthEmail() {
+      return isSignedIn() &&
+             ('email' in request.auth.token) &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function userData() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    function userExists() {
+      return isSignedIn() && exists(userDocPath(request.auth.uid));
+    }
+
+    function isActiveUser() {
+      return userExists() &&
+             ('status' in userData()) &&
+             userData().status == 'active';
+    }
+
+    function isAdmin() {
+      return isActiveUser() &&
+             ('role' in userData()) &&
+             userData().role == 'admin';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function bootstrapPath() {
+      return /databases/$(database)/documents/appMeta/bootstrap;
+    }
+
+    function isBootstrapped() {
+      return exists(bootstrapPath());
+    }
+
+    function invitePath(emailLower) {
+      return /databases/$(database)/documents/invites/$(emailLower);
+    }
+
+    function hasPendingInviteForAuth() {
+      return hasAuthEmail() &&
+             exists(invitePath(authEmailLower())) &&
+             ('status' in get(invitePath(authEmailLower())).data) &&
+             get(invitePath(authEmailLower())).data.status == 'pending';
+    }
+
+    // ===============================================================
+    // Type, Range & Format Validation Helpers
+    // ===============================================================
+
+    function isNonNegNum(v) {
+      return (v is int || v is float) && v >= 0;
+    }
+
+    function isPosNum(v) {
+      return (v is int || v is float) && v > 0;
+    }
+
+    // Guards against NaN / Infinity / absurd overflow (1e15 max)
+    function isFiniteNum(v) {
+      return (v is int || v is float) && v >= -1000000000000000 && v <= 1000000000000000;
+    }
+
+    function isFiniteNonNeg(v) {
+      return isNonNegNum(v) && v <= 1000000000000000;
+    }
+
+    function isFinitePos(v) {
+      return isPosNum(v) && v <= 1000000000000000;
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isReqStr(data, field, maxLen) {
+      return (field in data) &&
+             (data[field] is string) &&
+             data[field].size() > 0 &&
+             data[field].size() <= maxLen;
+    }
+
+    function isOptFiniteNonNeg(data, field) {
+      return !(field in data) || data[field] == null || isFiniteNonNeg(data[field]);
+    }
+
+    function isOptFiniteNum(data, field) {
+      return !(field in data) || data[field] == null || isFiniteNum(data[field]);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || data[field] == null || data[field] is bool;
+    }
+
+    function isOptList(data, field, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    function isOptMap(data, field, maxKeys) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is map && data[field].size() <= maxKeys);
+    }
+
+    // Accepts Firestore timestamp, bounded ISO date string, or non-negative epoch int
+    function isOptMetaTime(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             data[field] is timestamp ||
+             (data[field] is string && data[field].size() <= 40) ||
+             (data[field] is int && data[field] >= 0 && data[field] <= 1000000000000000);
+    }
+
+    function isValidEmail(v) {
+      return (v is string) &&
+             v.size() > 3 &&
+             v.size() <= 160 &&
+             v.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isReqDateStr(data, field) {
+      return isReqStr(data, field, 10) &&
+             data[field].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isOptDateStr(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              data[field].size() <= 10 &&
+              (data[field].size() == 0 || data[field].matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
+    }
+
+    function isCreatedAtUnchanged() {
+      return !('createdAt' in resource.data) ||
+             (('createdAt' in request.resource.data) &&
+              request.resource.data.createdAt == resource.data.createdAt);
+    }
+
+    function isFieldUnchangedIfPresent(field) {
+      return !(field in resource.data) ||
+             ((field in request.resource.data) &&
+              request.resource.data[field] == resource.data[field]);
+    }
+
+    // ===============================================================
+    // Domain Validator Functions (called in BOTH create and update)
+    // ===============================================================
+
+    function isValidBootstrap(data) {
+      return data.keys().hasOnly(['initialized', 'adminUid', 'poolName', 'createdAt', 'updatedAt']) &&
+             ('initialized' in data) && data.initialized == true &&
+             isReqStr(data, 'adminUid', 128) &&
+             isOptStr(data, 'poolName', 100) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidAppMetaDoc(data) {
+      return data.keys().size() <= 25 &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidLoginLookup(data, lookupKey) {
+      return lookupKey.size() > 3 &&
+             lookupKey.size() <= 120 &&
+             data.keys().hasOnly(['uid', 'authEmail', 'kind', 'loginId', 'phone', 'key', 'value', 'createdBy', 'createdAt', 'updatedAt']) &&
+             isReqStr(data, 'uid', 128) &&
+             isReqStr(data, 'authEmail', 160) &&
+             isValidEmail(data.authEmail) &&
+             ('kind' in data) && data.kind in ['id', 'mob'] &&
+             ((data.kind == 'id' && lookupKey.matches('^id_[^/]{1,116}$')) ||
+              (data.kind == 'mob' && lookupKey.matches('^mob_[^/]{1,115}$'))) &&
+             isOptStr(data, 'loginId', 80) &&
+             isOptStr(data, 'phone', 32) &&
+             isOptStr(data, 'key', 120) &&
+             isOptStr(data, 'value', 120) &&
+             isOptStr(data, 'createdBy', 128) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidInvite(data, emailLower) {
+      return emailLower.size() > 3 &&
+             emailLower.size() <= 160 &&
+             data.keys().size() <= 25 &&
+             ('status' in data) && data.status in ['pending', 'claimed', 'revoked', 'expired'] &&
+             isOptStr(data, 'email', 160) &&
+             isOptStr(data, 'authEmail', 160) &&
+             isOptStr(data, 'name', 100) &&
+             isOptStr(data, 'phone', 32) &&
+             isOptStr(data, 'loginId', 80) &&
+             isOptStr(data, 'memberId', 80) &&
+             (!('role' in data) || data.role == null || data.role in ['admin', 'member']) &&
+             isOptStr(data, 'invitedByUid', 128) &&
+             isOptStr(data, 'invitedByName', 100) &&
+             isOptStr(data, 'claimedByUid', 128) &&
+             isOptMetaTime(data, 'claimedAt') &&
+             isOptMetaTime(data, 'expiresAt') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidInviteClaim(data) {
+      return data.status == 'claimed' &&
+             isReqStr(data, 'claimedByUid', 128) &&
+             data.claimedByUid == request.auth.uid &&
+             isOptMetaTime(data, 'claimedAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidUser(data, uid) {
+      return data.keys().size() <= 30 &&
+             ('uid' in data) && data.uid == uid &&
+             ('role' in data) && data.role in ['admin', 'member'] &&
+             ('status' in data) && data.status in ['active', 'invited', 'disabled'] &&
+             isOptStr(data, 'name', 100) &&
+             isOptStr(data, 'phone', 32) &&
+             isOptStr(data, 'memberId', 80) &&
+             isOptStr(data, 'authEmail', 160) &&
+             isOptStr(data, 'loginId', 80) &&
+             isOptStr(data, 'theme', 30) &&
+             isOptMap(data, 'notificationPrefs', 30) &&
+             isOptBool(data, 'tourCompleted') &&
+             isOptMetaTime(data, 'lastLoginAt') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function inviteMemberIdMatches(data) {
+      let inv = get(invitePath(authEmailLower())).data;
+      return !('memberId' in inv) ||
+             inv.memberId == null ||
+             inv.memberId == '' ||
+             (('memberId' in data) && data.memberId == inv.memberId);
+    }
+
+    function isValidMember(data) {
+      return data.keys().size() <= 35 &&
+             isReqStr(data, 'name', 100) &&
+             ('units' in data) && isFiniteNonNeg(data.units) &&
+             ('contrib' in data) && isFiniteNonNeg(data.contrib) &&
+             ('wd' in data) && isFiniteNonNeg(data.wd) &&
+             ('spent' in data) && isFiniteNonNeg(data.spent) &&
+             ('status' in data) && data.status in ['active', 'removed'] &&
+             ('role' in data) && data.role in ['Admin', 'Member', 'Treasurer'] &&
+             isOptStr(data, 'id', 80) &&
+             isOptStr(data, 'uid', 128) &&
+             isOptStr(data, 'loginId', 80) &&
+             isOptStr(data, 'phone', 32) &&
+             isOptStr(data, 'email', 160) &&
+             isOptStr(data, 'authEmail', 160) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'color', 30) &&
+             isOptStr(data, 'avatar', 300) &&
+             isOptDateStr(data, 'joinDate') &&
+             isOptDateStr(data, 'joinedDate') &&
+             isOptStr(data, 'removedReason', 300) &&
+             isOptMetaTime(data, 'removedAt') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidContribution(data) {
+      return data.keys().size() <= 30 &&
+             isReqStr(data, 'memberId', 80) &&
+             ('amount' in data) && isFinitePos(data.amount) &&
+             isReqDateStr(data, 'date') &&
+             isOptStr(data, 'memberName', 100) &&
+             isOptStr(data, 'mode', 40) &&
+             isOptStr(data, 'method', 40) &&
+             isOptStr(data, 'paymentMode', 40) &&
+             isOptStr(data, 'ref', 100) &&
+             isOptStr(data, 'reference', 100) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'month', 10) &&
+             isOptStr(data, 'status', 30) &&
+             isOptFiniteNonNeg(data, 'units') &&
+             isOptFiniteNonNeg(data, 'nav') &&
+             isOptStr(data, 'createdBy', 128) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidInvestment(data) {
+      return data.keys().size() <= 35 &&
+             isReqStr(data, 'name', 120) &&
+             ('cat' in data) && data.cat in ['Stock', 'ETF', 'Gold', 'Silver', 'Other'] &&
+             ('qty' in data) && isFiniteNonNeg(data.qty) &&
+             ('cost' in data) && isFiniteNonNeg(data.cost) &&
+             ('price' in data) && isFiniteNonNeg(data.price) &&
+             isOptStr(data, 'symbol', 40) &&
+             isOptStr(data, 'ticker', 40) &&
+             isOptStr(data, 'exchange', 30) &&
+             isOptStr(data, 'currency', 10) &&
+             isOptStr(data, 'isin', 30) &&
+             isOptStr(data, 'sector', 60) &&
+             isOptStr(data, 'broker', 60) &&
+             isOptStr(data, 'ownerMemberId', 80) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptFiniteNonNeg(data, 'avgPrice') &&
+             isOptFiniteNonNeg(data, 'buyPrice') &&
+             isOptFiniteNonNeg(data, 'dividends') &&
+             isOptDateStr(data, 'date') &&
+             isOptMetaTime(data, 'lastUpdated') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().size() <= 35 &&
+             isReqStr(data, 'type', 20) &&
+             isReqDateStr(data, 'date') &&
+             ('amount' in data) && isFiniteNonNeg(data.amount) &&
+             isOptStr(data, 'memberId', 80) &&
+             isOptStr(data, 'memberName', 100) &&
+             isOptStr(data, 'investmentId', 80) &&
+             isOptStr(data, 'investmentName', 120) &&
+             isOptStr(data, 'asset', 120) &&
+             isOptStr(data, 'name', 120) &&
+             isOptStr(data, 'cat', 30) &&
+             isOptFiniteNonNeg(data, 'qty') &&
+             isOptFiniteNonNeg(data, 'price') &&
+             isOptFiniteNonNeg(data, 'fees') &&
+             isOptFiniteNonNeg(data, 'charges') &&
+             isOptFiniteNonNeg(data, 'tax') &&
+             isOptStr(data, 'mode', 40) &&
+             isOptStr(data, 'ref', 100) &&
+             isOptStr(data, 'reference', 100) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'desc', 500) &&
+             isOptStr(data, 'description', 500) &&
+             isOptStr(data, 'createdBy', 128) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidTransfer(data) {
+      return data.keys().size() <= 30 &&
+             isReqStr(data, 'fromMemberId', 80) &&
+             isReqStr(data, 'toMemberId', 80) &&
+             data.fromMemberId != data.toMemberId &&
+             ('qty' in data) && isFinitePos(data.qty) &&
+             isOptStr(data, 'fromMemberName', 100) &&
+             isOptStr(data, 'toMemberName', 100) &&
+             isOptStr(data, 'investmentId', 80) &&
+             isOptStr(data, 'investmentName', 120) &&
+             isOptStr(data, 'asset', 120) &&
+             isOptStr(data, 'name', 120) &&
+             isOptStr(data, 'cat', 30) &&
+             isOptDateStr(data, 'date') &&
+             isOptFiniteNonNeg(data, 'amount') &&
+             isOptFiniteNonNeg(data, 'value') &&
+             isOptFiniteNonNeg(data, 'price') &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'createdBy', 128) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidWithdrawalAdmin(data) {
+      return data.keys().size() <= 35 &&
+             isReqStr(data, 'memberId', 80) &&
+             ('amount' in data) && isFinitePos(data.amount) &&
+             isReqDateStr(data, 'date') &&
+             ('status' in data) && data.status in ['pending', 'approved', 'completed', 'rejected'] &&
+             isOptStr(data, 'memberName', 100) &&
+             isOptStr(data, 'requestedByUid', 128) &&
+             isOptStr(data, 'requestedByName', 100) &&
+             isOptStr(data, 'reason', 300) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'adminNote', 500) &&
+             isOptStr(data, 'mode', 40) &&
+             isOptStr(data, 'paymentMode', 40) &&
+             isOptStr(data, 'ref', 100) &&
+             isOptStr(data, 'reference', 100) &&
+             isOptStr(data, 'reviewedByUid', 128) &&
+             isOptStr(data, 'reviewedByName', 100) &&
+             isOptMetaTime(data, 'reviewedAt') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidWithdrawalRequest(data) {
+      return data.keys().hasOnly([
+               'memberId', 'memberName', 'requestedByUid', 'requestedByName',
+               'amount', 'date', 'reason', 'notes', 'note', 'status',
+               'mode', 'paymentMode', 'createdAt', 'updatedAt'
+             ]) &&
+             ('memberId' in userData()) &&
+             userData().memberId != null &&
+             userData().memberId != '' &&
+             ('memberId' in data) && data.memberId == userData().memberId &&
+             ('requestedByUid' in data) && data.requestedByUid == request.auth.uid &&
+             ('status' in data) && data.status == 'pending' &&
+             ('amount' in data) && isFinitePos(data.amount) &&
+             isReqDateStr(data, 'date') &&
+             isOptStr(data, 'memberName', 100) &&
+             isOptStr(data, 'requestedByName', 100) &&
+             isOptStr(data, 'reason', 300) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'mode', 40) &&
+             isOptStr(data, 'paymentMode', 40) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function canReadWithdrawal(data) {
+      return ('requestedByUid' in data && data.requestedByUid == request.auth.uid) ||
+             (('memberId' in userData()) &&
+              userData().memberId != null &&
+              userData().memberId != '' &&
+              ('memberId' in data) &&
+              data.memberId == userData().memberId);
+    }
+
+    function isValidPlEntry(data) {
+      return data.keys().size() <= 35 &&
+             isReqDateStr(data, 'date') &&
+             isReqStr(data, 'name', 120) &&
+             ('qty' in data) && isFinitePos(data.qty) &&
+             isOptStr(data, 'cat', 30) &&
+             isOptStr(data, 'symbol', 40) &&
+             isOptStr(data, 'investmentId', 80) &&
+             isOptDateStr(data, 'buyDate') &&
+             isOptDateStr(data, 'sellDate') &&
+             isOptFiniteNonNeg(data, 'buyPrice') &&
+             isOptFiniteNonNeg(data, 'sellPrice') &&
+             isOptFiniteNonNeg(data, 'cost') &&
+             isOptFiniteNonNeg(data, 'proceeds') &&
+             isOptFiniteNonNeg(data, 'fees') &&
+             isOptFiniteNonNeg(data, 'charges') &&
+             isOptFiniteNonNeg(data, 'tax') &&
+             isOptFiniteNonNeg(data, 'brokerage') &&
+             isOptFiniteNonNeg(data, 'holdingDays') &&
+             isOptFiniteNum(data, 'pnl') &&
+             isOptFiniteNum(data, 'pl') &&
+             isOptFiniteNum(data, 'realizedPl') &&
+             isOptFiniteNum(data, 'netPl') &&
+             isOptFiniteNum(data, 'profit') &&
+             isOptStr(data, 'taxType', 20) &&
+             isOptStr(data, 'term', 20) &&
+             isOptStr(data, 'notes', 500) &&
+             isOptStr(data, 'note', 500) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isNotificationVisibleToUser(data) {
+      return !('targetUid' in data) ||
+             data.targetUid == null ||
+             data.targetUid == '' ||
+             data.targetUid == request.auth.uid;
+    }
+
+    function isValidNotification(data, requireText) {
+      return data.keys().size() <= 25 &&
+             isOptStr(data, 'title', 160) &&
+             isOptStr(data, 'message', 1000) &&
+             isOptStr(data, 'body', 1000) &&
+             (!requireText ||
+              isReqStr(data, 'title', 160) ||
+              isReqStr(data, 'message', 1000) ||
+              isReqStr(data, 'body', 1000)) &&
+             isOptStr(data, 'type', 40) &&
+             isOptStr(data, 'severity', 30) &&
+             isOptStr(data, 'targetUid', 128) &&
+             isOptStr(data, 'link', 300) &&
+             isOptStr(data, 'route', 120) &&
+             isOptStr(data, 'actorUid', 128) &&
+             isOptList(data, 'readBy', 500) &&
+             isOptList(data, 'clearedBy', 500) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    // Ensures a member can only add or remove their own UID in readBy/clearedBy
+    function isOnlySelfToggledInList(field) {
+      let oldList = (field in resource.data && resource.data[field] is list) ? resource.data[field] : [];
+      let newList = (field in request.resource.data && request.resource.data[field] is list) ? request.resource.data[field] : [];
+      return (!(field in request.resource.data) ||
+              (request.resource.data[field] is list && request.resource.data[field].size() <= 500)) &&
+             (!(field in resource.data) || (field in request.resource.data)) &&
+             newList.toSet().difference(oldList.toSet()).hasOnly([request.auth.uid]) &&
+             oldList.toSet().difference(newList.toSet()).hasOnly([request.auth.uid]);
+    }
+
+    function isValidNotificationState(data) {
+      return data.keys().hasOnly(['readIds', 'clearedIds', 'clearedBeforeMs', 'prefs', 'updatedAt']) &&
+             isOptList(data, 'readIds', 1000) &&
+             isOptList(data, 'clearedIds', 1000) &&
+             isOptFiniteNonNeg(data, 'clearedBeforeMs') &&
+             isOptMap(data, 'prefs', 30) &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().size() <= 25 &&
+             isOptStr(data, 'title', 160) &&
+             isOptStr(data, 'body', 4000) &&
+             isOptStr(data, 'message', 4000) &&
+             (isReqStr(data, 'title', 160) ||
+              isReqStr(data, 'body', 4000) ||
+              isReqStr(data, 'message', 4000)) &&
+             isOptStr(data, 'authorUid', 128) &&
+             isOptStr(data, 'authorName', 100) &&
+             isOptStr(data, 'priority', 20) &&
+             isOptStr(data, 'category', 40) &&
+             isOptBool(data, 'pinned') &&
+             isOptMetaTime(data, 'expiresAt') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().size() <= 25 &&
+             ('actorUid' in data) && data.actorUid == request.auth.uid &&
+             isReqStr(data, 'action', 60) &&
+             isOptStr(data, 'actorName', 100) &&
+             isOptStr(data, 'actorEmail', 160) &&
+             isOptStr(data, 'entity', 60) &&
+             isOptStr(data, 'entityType', 60) &&
+             isOptStr(data, 'entityId', 128) &&
+             isOptStr(data, 'summary', 500) &&
+             isOptStr(data, 'details', 2000) &&
+             isOptMap(data, 'meta', 25) &&
+             isOptMap(data, 'metadata', 25) &&
+             isOptMetaTime(data, 'timestamp') &&
+             isOptMetaTime(data, 'createdAt');
+    }
+
+    function isValidBackup(data) {
+      return data.keys().size() <= 25 &&
+             isOptStr(data, 'label', 160) &&
+             isOptStr(data, 'name', 160) &&
+             isOptStr(data, 'version', 40) &&
+             isOptStr(data, 'createdByUid', 128) &&
+             isOptStr(data, 'createdByName', 100) &&
+             isOptStr(data, 'note', 500) &&
+             isOptStr(data, 'checksum', 128) &&
+             isOptFiniteNonNeg(data, 'recordCount') &&
+             isOptFiniteNonNeg(data, 'sizeBytes') &&
+             isOptMap(data, 'counts', 30) &&
+             (!('data' in data) || data.data == null || data.data is map || (data.data is string && data.data.size() <= 900000)) &&
+             (!('payload' in data) || data.payload == null || data.payload is map || (data.payload is string && data.payload.size() <= 900000)) &&
+             isOptMetaTime(data, 'createdAt');
+    }
+
+    function isValidSettings(data) {
+      return data.keys().size() <= 50 &&
+             isOptStr(data, 'poolName', 100) &&
+             isOptStr(data, 'currency', 10) &&
+             isOptStr(data, 'currencySymbol', 10) &&
+             isOptStr(data, 'theme', 30) &&
+             isOptStr(data, 'logoUrl', 500) &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt');
+    }
+
+    function isValidPushDevice(data) {
+      return data.keys().hasOnly([
+               'uid', 'token', 'platform', 'userAgent', 'deviceName',
+               'enabled', 'createdAt', 'updatedAt', 'lastSeenAt'
+             ]) &&
+             ('uid' in data) && data.uid == request.auth.uid &&
+             isReqStr(data, 'token', 4096) &&
+             isOptStr(data, 'platform', 40) &&
+             isOptStr(data, 'userAgent', 300) &&
+             isOptStr(data, 'deviceName', 100) &&
+             isOptBool(data, 'enabled') &&
+             isOptMetaTime(data, 'createdAt') &&
+             isOptMetaTime(data, 'updatedAt') &&
+             isOptMetaTime(data, 'lastSeenAt');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Application metadata (pre-login bootstrap check only; no listing)
+    match /appMeta/{docId} {
+      allow get: if docId == 'bootstrap' || isActiveUser();
+      allow list: if false;
+      allow create: if docId == 'bootstrap' &&
+                       !isBootstrapped() &&
+                       isSignedIn() &&
+                       isValidBootstrap(request.resource.data) &&
+                       request.resource.data.adminUid == request.auth.uid;
+      allow update: if isAdmin() && (
+                         (docId == 'bootstrap' &&
+                          isValidBootstrap(request.resource.data) &&
+                          isCreatedAtUnchanged()) ||
+                         (docId != 'bootstrap' &&
+                          isValidAppMetaDoc(request.resource.data) &&
+                          isCreatedAtUnchanged())
+                       );
+      allow delete: if false;
+    }
+
+    // 2. Login ID / Mobile lookup (single-doc get allowed pre-login; list denied to block scraping)
+    match /loginLookup/{lookupKey} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if (isAdmin() ||
+                        (!isBootstrapped() &&
+                         isSignedIn() &&
+                         request.resource.data.uid == request.auth.uid &&
+                         (!hasAuthEmail() || request.resource.data.authEmail.lower() == authEmailLower()))) &&
+                       isValidLoginLookup(request.resource.data, lookupKey);
+      allow update: if (isAdmin() ||
+                        (!isBootstrapped() &&
+                         isSignedIn() &&
+                         resource.data.uid == request.auth.uid &&
+                         request.resource.data.uid == request.auth.uid &&
+                         (!hasAuthEmail() || request.resource.data.authEmail.lower() == authEmailLower()))) &&
+                       isValidLoginLookup(request.resource.data, lookupKey) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 3. Invites (keyed by lowercase email)
+    match /invites/{emailLower} {
+      allow get: if isAdmin() || (hasAuthEmail() && authEmailLower() == emailLower);
+      allow list: if isAdmin();
+      allow create: if isAdmin() &&
+                       emailLower == emailLower.lower() &&
+                       isValidInvite(request.resource.data, emailLower);
+      allow update: if (isAdmin() &&
+                        isValidInvite(request.resource.data, emailLower) &&
+                        isFieldUnchangedIfPresent('email') &&
+                        isCreatedAtUnchanged()) ||
+                       (hasAuthEmail() &&
+                        authEmailLower() == emailLower &&
+                        resource.data.status == 'pending' &&
+                        request.resource.data.diff(resource.data).affectedKeys()
+                          .hasOnly(['status', 'claimedByUid', 'claimedAt', 'updatedAt']) &&
+                        isValidInviteClaim(request.resource.data));
+      allow delete: if isAdmin();
+    }
+
+    // 4. User profiles & RBAC source (contains PII — strict owner/admin read)
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidUser(request.resource.data, uid) && (
+                         isAdmin() ||
+                         (isOwner(uid) &&
+                          !isBootstrapped() &&
+                          request.resource.data.role == 'admin' &&
+                          request.resource.data.status == 'active') ||
+                         (isOwner(uid) &&
+                          request.resource.data.role == 'member' &&
+                          request.resource.data.status == 'active' &&
+                          hasPendingInviteForAuth() &&
+                          inviteMemberIdMatches(request.resource.data))
+                       );
+      allow update: if isValidUser(request.resource.data, uid) &&
+                       isCreatedAtUnchanged() &&
+                       isFieldUnchangedIfPresent('uid') && (
+                         isAdmin() ||
+                         (isOwner(uid) &&
+                          resource.data.status == 'active' &&
+                          request.resource.data.diff(resource.data).affectedKeys()
+                            .hasOnly(['name', 'phone', 'theme', 'notificationPrefs', 'tourCompleted', 'updatedAt', 'lastLoginAt']) &&
+                          request.resource.data.role == resource.data.role &&
+                          request.resource.data.status == resource.data.status &&
+                          isFieldUnchangedIfPresent('memberId') &&
+                          isFieldUnchangedIfPresent('authEmail') &&
+                          isFieldUnchangedIfPresent('loginId'))
+                       );
+      allow delete: if isAdmin() && uid != request.auth.uid;
+    }
+
+    // 5. Pool members roster
+    match /members/{memberId} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidMember(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidMember(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 6. Member contributions
+    match /contributions/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidContribution(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidContribution(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 7. Pool holdings / investments
+    match /investments/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidInvestment(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidInvestment(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 8. Unified investment & pool ledger transactions
+    match /transactions/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidTransaction(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidTransaction(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 9. Member-to-member investment transfers
+    match /transfers/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidTransfer(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidTransfer(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 10. Withdrawals (members can only view own & submit pending requests)
+    match /withdrawals/{id} {
+      allow read: if isAdmin() || (isActiveUser() && canReadWithdrawal(resource.data));
+      allow create: if (isAdmin() && isValidWithdrawalAdmin(request.resource.data)) ||
+                       (isActiveUser() && isValidWithdrawalRequest(request.resource.data));
+      allow update: if isAdmin() &&
+                       isValidWithdrawalAdmin(request.resource.data) &&
+                       isCreatedAtUnchanged() &&
+                       isFieldUnchangedIfPresent('requestedByUid');
+      allow delete: if isAdmin();
+    }
+
+    // 11. Realized P&L trade journal (calendar & tax tracker)
+    match /plEntries/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidPlEntry(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidPlEntry(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 12. Notifications (members can read targeted/broadcast & toggle only their own UID)
+    match /notifications/{id} {
+      allow read: if isAdmin() || (isActiveUser() && isNotificationVisibleToUser(resource.data));
+      allow create: if isAdmin() && isValidNotification(request.resource.data, true);
+      allow update: if (isAdmin() &&
+                        isValidNotification(request.resource.data, false) &&
+                        isCreatedAtUnchanged()) ||
+                       (isActiveUser() &&
+                        isNotificationVisibleToUser(resource.data) &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy', 'clearedBy']) &&
+                        isValidNotification(request.resource.data, false) &&
+                        isOnlySelfToggledInList('readBy') &&
+                        isOnlySelfToggledInList('clearedBy'));
+      allow delete: if isAdmin();
+    }
+
+    // 13. Per-user notification state (eliminates cross-user contention)
+    match /notificationState/{uid} {
+      allow read, delete: if isOwner(uid) || isAdmin();
+      allow create, update: if (isOwner(uid) || isAdmin()) &&
+                               isValidNotificationState(request.resource.data);
+    }
+
+    // 14. Pool announcements
+    match /announcements/{id} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidAnnouncement(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidAnnouncement(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 15. Immutable audit logs (admin read/create/delete; updates forbidden)
+    match /auditLogs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidAuditLog(request.resource.data);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // 16. Immutable backup snapshots (admin read/create/delete; updates forbidden)
+    match /backups/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidBackup(request.resource.data);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // 17. Pool & app settings
+    match /settings/{docId} {
+      allow read: if isActiveUser();
+      allow create: if isAdmin() && isValidSettings(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidSettings(request.resource.data) &&
+                       isCreatedAtUnchanged();
+      allow delete: if isAdmin();
+    }
+
+    // 18. Web/FCM push device registrations
+    match /pushDevices/{deviceId} {
+      allow read, delete: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn() && isValidPushDevice(request.resource.data);
+      allow update: if isSignedIn() &&
+                       resource.data.uid == request.auth.uid &&
+                       isValidPushDevice(request.resource.data) &&
+                       isCreatedAtUnchanged();
+    }
+
+    // 19. Explicit default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
